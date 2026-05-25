@@ -28,11 +28,12 @@ USAGE
   ccglass kimi   [args...]      Inspect Kimi (Moonshot, via Claude Code)
   ccglass opencode [args...]    Inspect OpenCode
   ccglass run [--provider P] -- <cmd...>   Inspect any client
+  ccglass proxy [--provider P] Start proxy only — point your IDE's API base URL at the proxy
   ccglass view                  Open the dashboard over existing .ccglass/ logs
   ccglass export <id> [--format raw|md|json|har]
 
 OPTIONS
-  --provider <p>      Force format/env for \`run\`
+  --provider <p>      Force format/env for \`run\` / \`proxy\`
                       Built-in: claude|codex|codex-azure|deepseek|kimi|openai|opencode
                               glm|ollama|lmstudio|openrouter|bedrock|vertex
   --upstream <url>    Override the upstream API (alias: --base-url)
@@ -60,6 +61,8 @@ EXAMPLES
   ccglass run --provider glm -- my-openai-cli     # set OPENAI_BASE_URL first
   ccglass run --provider bedrock -- claude        # set ANTHROPIC_BASE_URL first
   ccglass run --upstream https://my.api/v1 --env-var MY_BASE_URL -- my-tool
+  ccglass proxy --provider openai   # then set Cursor/Cline/Continue base URL to the proxy URL
+  ccglass proxy --provider claude   # for IDE extensions using Anthropic keys
   ccglass export <id> --format raw > request.http`;
 
 function parseArgs(argv) {
@@ -302,6 +305,50 @@ async function wrap(command, args, opts) {
   for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => child.kill(sig));
 }
 
+async function proxyOnly(opts) {
+  const providerKey = opts.provider || "openai";
+  const provider = resolveProvider(null, providerKey, opts.envVar);
+
+  let upstream = opts.upstream || (provider.upstream === "auto" ? null : provider.upstream);
+  if (!upstream && provider.autoUpstream) upstream = process.env[provider.envVar];
+
+  if (!upstream) {
+    process.stderr.write(
+      `ccglass: ${provider.label} needs an upstream URL.\n` +
+      `  Set ${provider.envVar} in your environment, or pass --upstream <url>.\n`
+    );
+    process.exit(1);
+  }
+
+  const store = new Store({ root: opts.dir, redact: opts.redact, format: provider.format });
+  const proxy = createProxy({ upstream, store });
+  const dashboard = createServer({ root: opts.dir, store });
+
+  const proxyPort = await listen(proxy, opts.proxyPort);
+  const dashPort = await listen(dashboard, opts.port);
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+  const dashUrl = `http://127.0.0.1:${dashPort}`;
+
+  process.stderr.write(
+    `\n  \x1b[36m●\x1b[0m ccglass proxy → ${upstream}\n` +
+    `    Set your IDE's API base URL to: \x1b[1m${proxyUrl}\x1b[0m\n` +
+    `    dashboard: \x1b[1m${dashUrl}\x1b[0m\n` +
+    `    (Ctrl-C to stop)\n\n`
+  );
+
+  if (opts.open) openBrowser(dashUrl);
+
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.on(sig, () => {
+      proxy.close();
+      dashboard.close();
+      process.exit(0);
+    });
+  }
+
+  await new Promise(() => {});
+}
+
 async function view(opts) {
   if (!fs.existsSync(opts.dir)) {
     process.stderr.write(`ccglass: no logs found at ${opts.dir}. Run \`ccglass\` first.\n`);
@@ -331,6 +378,7 @@ export async function main(argv) {
   if (rest.includes("-v") || rest.includes("--version")) return void process.stdout.write(VERSION + "\n");
 
   if (cmd === "view") return view(opts);
+  if (cmd === "proxy") return proxyOnly(opts);
   if (cmd === "export") return exportEntry(rest[1], opts);
   if (cmd === "run") {
     const dashIdx = rest.indexOf("--");
